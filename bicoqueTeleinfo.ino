@@ -18,7 +18,7 @@
 // TeleInfo Lib
 #include "lib/LibTeleinfo.h"
 #include "lib/LibTeleinfo.cpp"
-
+#include <SoftwareSerial.h>
 
 
 // firmware version
@@ -32,8 +32,9 @@
 #define NTP_SERVER "ntp.ovh.net"
 #define NTP_TIME_ZONE 1         // GMT +2:00
 
-#define SerialMon Serial1 
-
+//#define SerialData Serial2
+#define SerialMon Serial 
+SoftwareSerial SerialData(13, 15); // RX | TX
 
 WiFiUDP ntpUDP;
 // params WifiUDP object / ntp server / timeZone in sec / request ntp every xx milisec
@@ -1045,9 +1046,9 @@ void loop()
   static char c;
 
   // On a reçu un caractère ?
-  if ( Serial.available() ) {
+  if ( SerialData.available() ) {
     // Le lire
-    c = Serial.read();
+    c = SerialData.read();
 
     // Gérer
     tinfo.process(c);
