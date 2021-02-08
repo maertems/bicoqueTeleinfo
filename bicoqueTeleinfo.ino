@@ -15,15 +15,11 @@
 #include <NTPClient.h>
 #include <WiFiUdp.h>
 
-// TeleInfo Lib
-#include "lib/LibTeleinfo.h"
-#include "lib/LibTeleinfo.cpp"
-#include <SoftwareSerial.h>
 
 
 // firmware version
 #define SOFT_NAME "bicoqueTeleinfo"
-#define SOFT_VERSION "0.1.01"
+#define SOFT_VERSION "0.1.07"
 #define SOFT_DATE "2021-02-02"
 
 #define DEBUG 1
@@ -32,9 +28,8 @@
 #define NTP_SERVER "ntp.ovh.net"
 #define NTP_TIME_ZONE 1         // GMT +2:00
 
-//#define SerialData Serial2
-#define SerialMon Serial 
-SoftwareSerial SerialData(13, 15); // RX | TX
+#define SerialData Serial
+#define SerialMon Serial1 
 
 WiFiUDP ntpUDP;
 // params WifiUDP object / ntp server / timeZone in sec / request ntp every xx milisec
@@ -42,7 +37,11 @@ NTPClient timeClient(ntpUDP, NTP_SERVER , (NTP_TIME_ZONE * 3600) , 86400000);
 
 
 // Teleinfo
-TInfo tinfo;
+int lastRead     = 60000;
+int readInterval = 20*1000;
+String trame     = "";
+
+
 
 // Init
 bool networkEnable      = 1;
@@ -629,12 +628,18 @@ void webFsDownload()
 }
 
 
-
 void webApiConfig()
 {
   String dataJsonConfig = configSerialize();
   server.send(200, "application/json", dataJsonConfig);
 }
+
+void webApiMessage()
+{
+  server.send(200, "application/json", trame);
+}
+
+
 
 void webNotFound() {
   String message = "File Not Found\n\n";
@@ -753,53 +758,99 @@ void webWifiWrite()
 
 
 //Teleinfo
-/* ======================================================================
-Function: ADPSCallback 
-Purpose : called by library when we detected a ADPS on any phased
-Input   : phase number 
-            0 for ADPS (monophase)
-            1 for ADIR1 triphase
-            2 for ADIR2 triphase
-            3 for ADIR3 triphase
-Output  : - 
-Comments: should have been initialised in the main sketch with a
-          tinfo.attachADPSCallback(ADPSCallback())
-====================================================================== */
-void ADPSCallback(uint8_t phase)
+boolean ticCheck()
 {
-  // n = numero de la phase 1 à 3
-  if (phase == 0)
-    phase = 1;
-  SerialMon.print(F("ADPS:"));
-  SerialMon.println('0' + phase);
-}
+  boolean error = false;
 
-/* ======================================================================
-Function: DataCallback 
-Purpose : callback when we detected new or modified data received
-Input   : linked list pointer on the concerned data
-          current flags value
-Output  : - 
-Comments: -
-====================================================================== */
-void DataCallback(ValueList * me, uint8_t  flags)
-{
 
-  // Nouvelle etiquette ?
-  if (flags & TINFO_FLAGS_ADDED) {
-    SerialMon.print(F("NEW -> "));
+  //Serial.println("reading..");
+  trame="";
+
+  //Vide le buffer : indispensable !
+  while(Serial.available())
+  {
+    Serial.read();
+  };
+
+  //On attend le debut (et on arrete si ca dure plus de 5 secondes)
+  while(Serial.read()!=0x02)
+  {
+    yield();
+    if(millis() - lastRead > 5000)
+    {
+      error = true;
+      trame = "Erreur de lecteur sur le compteur";
+      break;
+    }
   }
 
-  // Valeur de l'étiquette qui a changée ?
-  if (flags & TINFO_FLAGS_UPDATED) {
-    SerialMon.print(F("MAJ -> "));
-  }
-
-  // Display values
-  SerialMon.print(me->name);
-  SerialMon.print("=");
-  SerialMon.println(me->value);
+  return error;
 }
+
+void ticGetInfo()
+{
+
+  //boucle pour récuperer le contenu du port serieO
+  while(true)
+  { 
+
+    //On attent le buffer, (!)
+    while(!Serial.available())
+    {
+      yield();
+    };
+
+    char c = Serial.read();
+
+    //fin de la trame
+    if(c==0X03)
+    {
+      break;
+    }
+    else
+    {   
+      trame += c;
+    }
+    yield();
+  };
+
+
+  int start = -1;
+  int stop  = -1;
+  int i     = 0;
+
+  if(trame.length()>0)
+  {
+    while(true)
+    {
+      start = trame.indexOf(0x0A,stop+1); //le stop précédent
+
+      if (start==-1) { break; } //fini !
+
+      stop = trame.indexOf(0x0D,start+1);
+
+      int sep1=trame.indexOf(0x20,start+1);
+      int sep2=trame.indexOf(0x20,sep1+1);
+                                        
+      String libel = trame.substring(start+1,sep1);
+      String val   = trame.substring(sep1+1,sep2);
+      String crc   = trame.substring(sep2+1,stop);
+
+      //sendMQTT(libel,val); //if checksum ok
+
+      i++;
+      if(i>50)
+      {
+        break;
+        // Serial.println("Erreur");
+      };
+
+      yield();
+    }
+  }
+}
+
+
 
 
 
@@ -908,6 +959,7 @@ void setup()
   server.on("/reboot", webReboot);
 
   server.on("/api/config", webApiConfig);
+  server.on("/api/message", webApiMessage);
 
   server.on("/setting", webWifiWrite);
   server.on("/wifi", webWifiSetup);
@@ -979,14 +1031,6 @@ void setup()
     configSave();
   }
 
-
-  // Init teleinfo
-  tinfo.init();
-
-  // Attacher les callback dont nous avons besoin
-  // pour cette demo, ADPS et TRAME modifiée
-  tinfo.attachADPS(ADPSCallback);
-  tinfo.attachData(DataCallback);
 }
 
 
@@ -1043,20 +1087,15 @@ void loop()
 
 
 
-  static char c;
+  if(millis()-lastRead > readInterval || millis()-lastRead < 0)
+  {
+    lastRead       = millis();
 
-  // On a reçu un caractère ?
-  if ( SerialData.available() ) {
-    // Le lire
-    c = SerialData.read();
+    if (! ticCheck())
+    {
+      ticGetInfo();
+    }
 
-    // Gérer
-    tinfo.process(c);
-
-    // L'affcher dans la console
-    if (c!=TINFO_STX && c!=TINFO_ETX) {
-      SerialMon.print(c);
-   }
   }
 
 
@@ -1080,5 +1119,5 @@ void loop()
 
   }
 
-  delay(100);
+  //delay(100);
 }
