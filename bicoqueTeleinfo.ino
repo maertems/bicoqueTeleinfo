@@ -91,7 +91,10 @@ typedef struct config
 config softConfig;
 
 
-
+typedef struct teleinfo
+{
+  String CompteurAdresse;
+};
 
 
 
