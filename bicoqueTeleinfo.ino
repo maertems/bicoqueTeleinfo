@@ -19,7 +19,7 @@
 
 // firmware version
 #define SOFT_NAME "bicoqueTeleinfo"
-#define SOFT_VERSION "0.1.07"
+#define SOFT_VERSION "0.1.08"
 #define SOFT_DATE "2021-02-02"
 
 #define DEBUG 1
@@ -28,8 +28,7 @@
 #define NTP_SERVER "ntp.ovh.net"
 #define NTP_TIME_ZONE 1         // GMT +2:00
 
-#define SerialData Serial
-#define SerialMon Serial1 
+#define SerialMon Serial1
 
 WiFiUDP ntpUDP;
 // params WifiUDP object / ntp server / timeZone in sec / request ntp every xx milisec
@@ -873,6 +872,7 @@ void setup()
   SerialMon.println("");
   SerialMon.print("Welcome to "); SerialMon.print(SOFT_NAME); SerialMon.print(" - "); SerialMon.println(SOFT_VERSION);
 
+  Serial.begin(9600,SERIAL_7E1); //config pour lire la TI
 
   // FileSystem
   if (SPIFFS.begin())
@@ -1013,7 +1013,7 @@ void setup()
 
 
   //-- things to do for upgrade after internet connection TODO: what we do if we have not internet connection... Example for the first use....
-  if ( softConfig.softVersion < "0.1.01")
+  if ( softConfig.softVersion < "0.1.07")
   {
     updateWebServerFile("/webserver/bootstrap-3.4.1.min.css");
     updateWebServerFile("/webserver/bootstrap-3.4.1.min.js");
