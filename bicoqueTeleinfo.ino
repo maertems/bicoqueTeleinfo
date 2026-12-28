@@ -1,5 +1,8 @@
 /*
 
+bicoqueTeleinfo : read the teleinfo (TIC) of a Linky meter in standard mode and
+give the last frame over HTTP. Nothing is stored : values stay in RAM.
+
 References :
 https://blog.electronique-radioamateur.fr/tic-linky-en-mode-standard/
 https://github.com/jbdesbas/esp8266teleinfo/blob/master/esp8266teleinfo.ino
@@ -16,47 +19,58 @@ https://jbdesbas.wordpress.com/2017/02/25/recuperer-les-informations-du-compteur
 #include <ArduinoJson.h>
 #include <FS.h>
 
-// NTP
-#include <NTPClient.h>
-#include <WiFiUdp.h>
-
+#include "lib/tic.h"
 
 
 // firmware version
 #define SOFT_NAME "bicoqueTeleinfo"
-#define SOFT_VERSION "0.1.12"
-#define SOFT_DATE "2021-02-12"
+#define SOFT_VERSION "0.1.13"
+#define SOFT_DATE "2026-12-28"
 
 #define DEBUG 1
 
-// NTP Constant
-#define NTP_SERVER "ntp.ovh.net"
-#define NTP_TIME_ZONE 1         // GMT +2:00
-
+// Debug traces : Serial1 (TX only, GPIO2 / D4). Serial (RX) is used by the teleinfo
 #define SerialMon Serial1
 
-WiFiUDP ntpUDP;
-// params WifiUDP object / ntp server / timeZone in sec / request ntp every xx milisec
-NTPClient timeClient(ntpUDP, NTP_SERVER , (NTP_TIME_ZONE * 3600) , 86400000);
+// Wifi : same stack as bicoqueEVSE (list of networks, prefered one first)
+#define WIFINUMBER           3         // number of wifi networks into config
+#define WIFI_RETRY_INTERVAL  30000UL   // ms between 2 scans when wifi is down
+#define WIFI_BOOT_WINDOW     600000UL  // ms of wifi at startup when wifi is disabled into config
+
+// Teleinfo
+#define TIC_BYTE_TIMEOUT     1000UL    // ms without any char inside a frame : frame is dropped
+#define TIC_FRAME_TIMEOUT    15000UL   // ms without any good frame : error message instead of the frame
+#define TIC_RX_BUFFER        1024      // uart buffer : about 1 s of data at 9600 bauds
+
+// Update
+#define UPDATE_INTERVAL      3600000UL // ms between 2 update checks
 
 
 // Teleinfo
-int lastRead     = 60000;
-int readInterval = 10*1000;
-String trame     = "";
-
+TicReceiver ticRx;                       // frame being received
+char ticFrame[TIC_FRAME_MAX + 1];        // last good frame, given by /api/message
+int  ticFrameLen               = 0;
+int  ticFrameGroups            = 0;
+bool ticFrameError             = false;  // no good frame since TIC_FRAME_TIMEOUT
+unsigned long ticLastByte      = 0;
+unsigned long ticLastFrame     = 0;
+unsigned long ticFramesOk      = 0;
+unsigned long ticFramesBad     = 0;
 
 
 // Init
 bool networkEnable      = 1;
 bool internetConnection = 0;
 IPAddress ip;
-int wifiActivationTempo = 600; // Time to enable wifi if it s define disable
-String messageToLog     = "";
 
-// Timer variable
-int timerPerHourLast     = 0;
-int rebootEvry           = 2;  // hours
+unsigned long wifiLastScan = 0;
+bool wifiScanRunning       = false;
+bool wifiApActive          = false;
+bool wifiBootWindow        = false;
+
+// Update check
+unsigned long updateLastCheck = 0;
+bool updateChecked            = false;
 
 
 // Wifi AP info for configuration
@@ -73,72 +87,60 @@ ESP8266WebServer server(80);
 
 
 // config default
-typedef struct configWifi
+// >>> config structs
+struct configWifiList
 {
   String ssid;
   String password;
-  boolean enable;
 };
-typedef struct configCloud
+struct configWifi
 {
   boolean enable = 1;
-  String  url;
-  String  apiKey;
+  int prefered   = 0;   // index of the network to try first
+  int nextRecord = 0;   // index used by the next network saved with /setting
+  configWifiList list[WIFINUMBER];
 };
-typedef struct config
+struct config
 {
   configWifi wifi;
-  configCloud cloud;
   String softName;
   String softVersion;
   boolean checkUpdateEnable = 1;
 };
+// <<< config structs
 config softConfig;
 
 
-typedef struct teleinfo
+struct teleinfo
 {
   String CompteurAdresseSecondaire;
   String CompteurPRM;
   String CompteurTicVersion;
   String AbonementType;
-  int AbonementPuissance;
-  int AbonementPuissanceCoupure;
+  int AbonementPuissance = 0;
 
   String reveleDate;
   String releveTarif;
-  int releveRelais;
-  int releveIndexEnCours;
-  unsigned long releveEnergieTotal;
-  unsigned long releveEnergieHeurePleine;
-  unsigned long releveEnergieHeureCreuse;
+  int releveRelais = 0;
+  int releveIndexEnCours = 0;
+  unsigned long releveEnergieTotal = 0;
+  unsigned long releveEnergieHeurePleine = 0;
+  unsigned long releveEnergieHeureCreuse = 0;
 
+  int releveCourantPhase1 = 0;
+  int releveCourantPhase2 = 0;
+  int releveCourantPhase3 = 0;
 
-  int releveCourantPhase1;
-  int releveCourantPhase2;
-  int releveCourantPhase3;
+  int releveTensionPhase1 = 0;
+  int releveTensionPhase2 = 0;
+  int releveTensionPhase3 = 0;
 
-  int releveTensionPhase1;
-  int releveTensionPhase2;
-  int releveTensionPhase3;
-
-  int relevePuissanceTotal;
-  int relevePuissancePhase1;
-  int relevePuissancePhase2;
-  int relevePuissancePhase3;
-
+  int relevePuissanceTotal = 0;
+  int relevePuissancePhase1 = 0;
+  int relevePuissancePhase2 = 0;
+  int relevePuissancePhase3 = 0;
 };
 teleinfo tic;
-
-
-
-
-
-
-
-
-
-
 
 
 
@@ -173,25 +175,12 @@ String storageRead(String fileName)
   String dataText;
 
   File file = SPIFFS.open(fileName, "r");
-  if (!file)
+  if (file)
   {
-    //logger("FS: opening file error");
-    //-- debug
-  }
-  else
-  {
-    size_t sizeFile = file.size();
-    if (sizeFile > 400 and 1 == 0)
-    {
-       SerialMon.println("Size of file is too clarge");
-    }
-    else
-    {
-      dataText = file.readString();
-    }
+    dataText = file.readString();
+    file.close();
   }
 
-  file.close();
   return dataText;
 }
 void storageDel(String fileName)
@@ -199,48 +188,125 @@ void storageDel(String fileName)
   SPIFFS.remove(fileName);
 }
 
-bool storageWrite(char *fileName, String dataText)
+// Write into a temporary file then swap : a power loss during the write
+// must not destroy the previous content.
+bool storageWrite(const char *fileName, String dataText)
 {
-  File file = SPIFFS.open(fileName, "w");
-  file.println(dataText);
+  String tmpName = String(fileName) + ".tmp";
 
-
+  File file = SPIFFS.open(tmpName, "w");
+  if (!file)
+  {
+    return false;
+  }
+  size_t written = file.print(dataText);
   file.close();
 
-  return true;
-}
+  if (written != dataText.length())
+  {
+    // Write failed (FS full ?). Keep the previous file
+    SPIFFS.remove(tmpName);
+    return false;
+  }
 
-bool storageAppend(String fileName, String dataText)
-{
-  File file = SPIFFS.open(fileName, "a");
-  file.print(dataText);
-  file.close();
-  return true;
-}
-
-bool storageClear(char *fileName)
-{
+  // SPIFFS can not rename over an existing file
   SPIFFS.remove(fileName);
-  return true;
+  return SPIFFS.rename(tmpName, fileName);
 }
 
+// To call at boot, before reading fileName : finish or cancel a write interrupted by a power loss
+void storageRecover(const char *fileName)
+{
+  String tmpName = String(fileName) + ".tmp";
+  if (!SPIFFS.exists(tmpName))
+  {
+    return;
+  }
+
+  if (SPIFFS.exists(fileName))
+  {
+    // Stopped before the swap : temporary file can be incomplete, keep the previous one
+    SPIFFS.remove(tmpName);
+  }
+  else
+  {
+    // Stopped between remove and rename : temporary file is complete
+    SPIFFS.rename(tmpName, fileName);
+  }
+}
+
+
+// >>> config json
+void configToJson(JsonDocument &jsonConfig, config &ConfigTemp)
+{
+  JsonObject jsonConfigWifi    = jsonConfig.createNestedObject("wifi");
+  JsonArray jsonConfigWifiList = jsonConfigWifi.createNestedArray("list");
+
+  jsonConfig["checkUpdateEnable"] = ConfigTemp.checkUpdateEnable;
+  jsonConfig["softName"]          = ConfigTemp.softName;
+  jsonConfig["softVersion"]       = ConfigTemp.softVersion;
+  jsonConfigWifi["enable"]        = ConfigTemp.wifi.enable;
+  jsonConfigWifi["prefered"]      = ConfigTemp.wifi.prefered;
+  jsonConfigWifi["nextRecord"]    = ConfigTemp.wifi.nextRecord;
+
+  for (int i = 0; i < WIFINUMBER; i++)
+  {
+    JsonObject wifiInfo  = jsonConfigWifiList.createNestedObject();
+    wifiInfo["ssid"]     = ConfigTemp.wifi.list[i].ssid;
+    wifiInfo["password"] = ConfigTemp.wifi.list[i].password;
+  }
+}
+
+// Old versions wrote booleans as 0 / 1, new ones as true / false : accept both
+bool configBool(JsonVariant value, bool defaultValue)
+{
+  if (value.is<bool>()) { return value.as<bool>(); }
+  if (value.is<int>())  { return value.as<int>() != 0; }
+  return defaultValue;
+}
+
+// Return true if the file had the old format (before 0.1.13 : one network, wifi.ssid / wifi.password)
+// and was converted : it has to be saved.
+bool configFromJson(JsonDocument &jsonConfig, config &ConfigTemp)
+{
+  bool converted = false;
+
+  ConfigTemp.checkUpdateEnable = configBool(jsonConfig["checkUpdateEnable"], true);
+  ConfigTemp.softName          = jsonConfig["softName"] | "";
+  ConfigTemp.softVersion       = jsonConfig["softVersion"] | "";
+  ConfigTemp.wifi.enable       = configBool(jsonConfig["wifi"]["enable"], true);
+  ConfigTemp.wifi.prefered     = jsonConfig["wifi"]["prefered"] | 0;
+  ConfigTemp.wifi.nextRecord   = jsonConfig["wifi"]["nextRecord"] | 0;
+
+  for (int i = 0; i < WIFINUMBER; i++)
+  {
+    ConfigTemp.wifi.list[i].ssid     = jsonConfig["wifi"]["list"][i]["ssid"] | "";
+    ConfigTemp.wifi.list[i].password = jsonConfig["wifi"]["list"][i]["password"] | "";
+  }
+
+  if (jsonConfig["wifi"]["list"].isNull())
+  {
+    // Old format : the only network becomes the first one of the list
+    ConfigTemp.wifi.list[0].ssid     = jsonConfig["wifi"]["ssid"] | "";
+    ConfigTemp.wifi.list[0].password = jsonConfig["wifi"]["password"] | "";
+    ConfigTemp.wifi.prefered         = 0;
+    ConfigTemp.wifi.nextRecord       = (ConfigTemp.wifi.list[0].ssid.length() > 0) ? 1 : 0;
+    converted = true;
+  }
+
+  if (ConfigTemp.wifi.prefered < 0 || ConfigTemp.wifi.prefered >= WIFINUMBER)     { ConfigTemp.wifi.prefered = 0; }
+  if (ConfigTemp.wifi.nextRecord < 0 || ConfigTemp.wifi.nextRecord >= WIFINUMBER) { ConfigTemp.wifi.nextRecord = 0; }
+
+  return converted;
+}
+// <<< config json
 
 String configSerialize()
 {
   String dataJsonConfig;
   DynamicJsonDocument jsonConfig(1200);
-  JsonObject jsonConfigWifi    = jsonConfig.createNestedObject("wifi");
-  JsonObject jsonConfigCloud   = jsonConfig.createNestedObject("cloud");
 
-  jsonConfig["checkUpdateEnable"] = softConfig.checkUpdateEnable;
-  jsonConfig["softName"]          = softConfig.softName;
-  jsonConfig["softVersion"]       = softConfig.softVersion;
-  jsonConfigWifi["ssid"]          = softConfig.wifi.ssid;
-  jsonConfigWifi["password"]      = softConfig.wifi.password;
-  jsonConfigWifi["enable"]        = softConfig.wifi.enable;
-  jsonConfigCloud["apiKey"]       = softConfig.cloud.apiKey;
-  jsonConfigCloud["url"]          = softConfig.cloud.url;
-  jsonConfigCloud["enable"]       = softConfig.cloud.enable;
+  configToJson(jsonConfig, softConfig);
   serializeJson(jsonConfig, dataJsonConfig);
 
   return dataJsonConfig;
@@ -254,16 +320,17 @@ bool configSave()
 
   if (DEBUG)
   {
-    SerialMon.print("write config : ");
-    SerialMon.println(dataJsonConfig);
-    SerialMon.print("Return of write : "); SerialMon.println(fnret);
+    SerialMon.print(F("Config: write, return : ")); SerialMon.println(fnret);
   }
 
   return fnret;
 }
 
-bool configRead(config &ConfigTemp)
+// converted : set to true if the file had the old format (see configFromJson)
+bool configRead(config &ConfigTemp, bool &converted)
 {
+  converted = false;
+
   String dataJsonConfig;
   DynamicJsonDocument jsonConfig(1200);
 
@@ -272,40 +339,29 @@ bool configRead(config &ConfigTemp)
   DeserializationError jsonError = deserializeJson(jsonConfig, dataJsonConfig);
   if (jsonError)
   {
-    SerialMon.println("Got Error when deserialization : "); //SerialMon.println(jsonError);
-    SerialMon.print(F("deserializeJson() failed: "));
+    SerialMon.print(F("Config: deserializeJson() failed: "));
     SerialMon.println(jsonError.c_str());
     return false;
-    // Getting error when deserialise... I don know what to do here...
   }
 
-  ConfigTemp.checkUpdateEnable = jsonConfig["checkUpdateEnable"];
-  ConfigTemp.softName          = jsonConfig["softName"].as<String>();
-  ConfigTemp.softVersion       = jsonConfig["softVersion"].as<String>();
-  ConfigTemp.wifi.ssid         = jsonConfig["wifi"]["ssid"].as<String>();
-  ConfigTemp.wifi.password     = jsonConfig["wifi"]["password"].as<String>();
-  ConfigTemp.wifi.enable       = jsonConfig["wifi"]["enable"];
-  ConfigTemp.cloud.enable      = jsonConfig["cloud"]["enable"];
-  ConfigTemp.cloud.apiKey      = jsonConfig["cloud"]["apiKey"].as<String>();
-  ConfigTemp.cloud.url         = jsonConfig["cloud"]["url"].as<String>();
+  converted = configFromJson(jsonConfig, ConfigTemp);
   return true;
-
 }
 
-void configDump(config ConfigTemp)
+void configDump(config &ConfigTemp)
 {
-  SerialMon.println("wifi data :");
-  SerialMon.print("  - ssid : "); SerialMon.println(ConfigTemp.wifi.ssid);
-  SerialMon.print("  - password : "); SerialMon.println(ConfigTemp.wifi.password);
-  SerialMon.print("  - enable : "); SerialMon.println(ConfigTemp.wifi.enable);
-  SerialMon.println("Cloud data :");
-  SerialMon.print("  - enable : "); SerialMon.println(ConfigTemp.cloud.enable);
-  SerialMon.print("  - apiKey : "); SerialMon.println(ConfigTemp.cloud.apiKey);
-  SerialMon.print("  - url : "); SerialMon.println(ConfigTemp.cloud.url);
-  SerialMon.println("General data :");
-  SerialMon.print("  - checkUpdateEnable : "); SerialMon.println(ConfigTemp.checkUpdateEnable);
-  SerialMon.print("  - softName : "); SerialMon.println(ConfigTemp.softName);
-  SerialMon.print("  - softVersion : "); SerialMon.println(ConfigTemp.softVersion);
+  SerialMon.println(F("wifi data :"));
+  SerialMon.print(F("  - enable : ")); SerialMon.println(ConfigTemp.wifi.enable);
+  SerialMon.print(F("  - prefered : ")); SerialMon.println(ConfigTemp.wifi.prefered);
+  SerialMon.println(F("  - list : "));
+  for (int i = 0; i < WIFINUMBER; i++)
+  {
+    SerialMon.print(F("    - ")); SerialMon.println(ConfigTemp.wifi.list[i].ssid);
+  }
+  SerialMon.println(F("General data :"));
+  SerialMon.print(F("  - checkUpdateEnable : ")); SerialMon.println(ConfigTemp.checkUpdateEnable);
+  SerialMon.print(F("  - softName : ")); SerialMon.println(ConfigTemp.softName);
+  SerialMon.print(F("  - softVersion : ")); SerialMon.println(ConfigTemp.softVersion);
 }
 
 
@@ -313,13 +369,13 @@ void configDump(config ConfigTemp)
 // ------------------------------
 // Wifi
 // ------------------------------
+// Blocking : only used at boot
 bool wifiConnectSsid(const char* ssid, const char* password)
 {
-  SerialMon.println(ssid);
   WiFi.begin(ssid, password);
   int c = 0;
-  SerialMon.println("Waiting for Wifi to connect");
-  while ( c < 80 ) {
+  SerialMon.println(F("Waiting for Wifi to connect"));
+  while ( c < 40 ) {
     if (WiFi.status() == WL_CONNECTED) {
       return true;
     }
@@ -328,114 +384,222 @@ bool wifiConnectSsid(const char* ssid, const char* password)
     c++;
   }
   SerialMon.println("");
-  SerialMon.println("Connect timed out, opening AP");
+  SerialMon.println(F("Connect timed out"));
   return false;
 }
 String wifiScan(void)
 {
   String st;
   int n = WiFi.scanNetworks();
-  SerialMon.println("scan done");
-  if (n == 0)
-    SerialMon.println("no networks found");
-  else
+  if (n == WIFI_SCAN_RUNNING)
   {
-    SerialMon.print(n);
-    SerialMon.println(" networks found");
-    st = "<ol>";
+    // A background scan is running (see wifiCheck)
+    return F("<p>Scan in progress, reload this page in a few seconds</p>");
+  }
+
+  if (n > 0)
+  {
+    st = F("<ol>");
     for (int i = 0; i < n; ++i)
     {
       // Print SSID and RSSI for each network found
-      st += "<li>";
+      st += F("<li>");
       st += WiFi.SSID(i);
-      st += " (";
+      st += F(" (");
       st += WiFi.RSSI(i);
-      st += ")";
+      st += F(")");
       st += (WiFi.encryptionType(i) == ENC_TYPE_NONE) ? " " : "*";
-      st += "</li>";
-      SerialMon.print(i + 1);
-      SerialMon.print(": ");
-      SerialMon.print(WiFi.SSID(i));
-      SerialMon.print(" (");
-      SerialMon.print(WiFi.RSSI(i));
-      SerialMon.print(")");
-      SerialMon.println((WiFi.encryptionType(i) == ENC_TYPE_NONE) ? " " : "*");
-      delay(10);
+      st += F("</li>");
     }
-    st += "</ol>";
+    st += F("</ol>");
   }
-  SerialMon.println("");
-  delay(100);
+  WiFi.scanDelete();
 
   return st;
 }
-void wifiReset()
-{
-  softConfig.wifi.ssid     = "";
-  softConfig.wifi.password = "";
-  configSave();
 
-  WiFi.mode(WIFI_OFF);
-  WiFi.disconnect();
-}
-int wifiPower()
+// Return true if at least one ssid is configured
+bool wifiHasConfig()
 {
-  int dBm = WiFi.RSSI();
-  int quality;
-  // dBm to Quality:
-  if (dBm <= -100)     { quality = 0; }
-  else if (dBm >= -50) { quality = 100; }
-  else                 { quality = 2 * (dBm + 100); }
-
-  return quality;
+  for (int i = 0; i < WIFINUMBER; i++)
+  {
+    if (softConfig.wifi.list[i].ssid.length() > 0) { return true; }
+  }
+  return false;
 }
 
-void wifiDisconnect()
+// Search a configured ssid into the last scan result. Prefered one first.
+// Return the index into softConfig.wifi.list or -1 if nothing found
+int wifiFindKnownNetwork(int networksFound)
 {
-  WiFi.mode( WIFI_OFF );
-}
+  int prefered = softConfig.wifi.prefered;
+  if (prefered < 0 || prefered >= WIFINUMBER) { prefered = 0; }
 
-bool wifiConnect(String ssid, String password)
-{
-    if ( DEBUG ) { SerialMon.println("Enter wifi config"); }
+  for (int k = 0; k < WIFINUMBER; k++)
+  {
+    int i = (prefered + k) % WIFINUMBER;
+    if (softConfig.wifi.list[i].ssid.length() == 0) { continue; }
 
-    if (DEBUG) { SerialMon.print("Wifi: Connecting to '"); SerialMon.print(ssid); SerialMon.println("'"); }
-
-    // Unconnect from AP
-    WiFi.mode(WIFI_AP);
-    WiFi.disconnect();
-
-    // Connecting to SSID
-    WiFi.mode(WIFI_STA);
-    WiFi.hostname(SOFT_NAME);
-
-    bool wifiConnected = wifiConnectSsid(ssid.c_str(), password.c_str());
-
-    if (wifiConnected)
+    for (int j = 0; j < networksFound; j++)
     {
-      if (DEBUG) { SerialMon.println("WiFi connected"); }
-      internetConnection = 1;
-
-      ip = WiFi.localIP();
-
-      return true;
+      if (softConfig.wifi.list[i].ssid == WiFi.SSID(j)) { return i; }
     }
+  }
+  return -1;
+}
 
-    // Disconnecting from Standard Mode
-    WiFi.mode(WIFI_STA);
+// Standalone mode : open the AP used to configure the wifi.
+// STA stay enable to be able to scan and reconnect.
+void wifiStartAp()
+{
+  if (wifiApActive) { return; }
+
+  if (DEBUG) { SerialMon.println(F("Wifi: start AP mode")); }
+  WiFi.mode(WIFI_AP_STA);
+  WiFi.softAP(wifiApSsid);
+  ip = WiFi.softAPIP();
+  wifiApActive = true;
+}
+void wifiStopAp()
+{
+  if (!wifiApActive) { return; }
+
+  if (DEBUG) { SerialMon.println(F("Wifi: stop AP mode")); }
+  WiFi.softAPdisconnect(true);
+  wifiApActive = false;
+}
+
+// Called once from setup(). Can block (scan and connection)
+void wifiSetup()
+{
+  if (DEBUG) { SerialMon.println(F("Enter wifi config")); }
+
+  internetConnection = 0;
+  WiFi.mode(WIFI_STA);
+  WiFi.hostname(SOFT_NAME);
+
+  if (softConfig.wifi.enable == 0)
+  {
+    // Enable Wifi for 10 minutes at startup.
+    if (DEBUG) { SerialMon.println(F("Wifi: disabled into config, shutdown in 10 mins")); }
+    wifiBootWindow = true;
+  }
+
+  if (wifiHasConfig())
+  {
+    int wifiFound = WiFi.scanNetworks();
+    int wifiIndex = -1;
+    if (wifiFound > 0) { wifiIndex = wifiFindKnownNetwork(wifiFound); }
+    WiFi.scanDelete();
+
+    if (DEBUG) { SerialMon.print(F("Wifi: networks found : ")); SerialMon.println(wifiFound); }
+
+    if (wifiIndex >= 0)
+    {
+      if (DEBUG) { SerialMon.print(F("Wifi: Connecting to '")); SerialMon.print(softConfig.wifi.list[wifiIndex].ssid); SerialMon.println(F("'")); }
+      internetConnection = wifiConnectSsid(softConfig.wifi.list[wifiIndex].ssid.c_str(), softConfig.wifi.list[wifiIndex].password.c_str());
+    }
+    else
+    {
+      if (DEBUG) { SerialMon.println(F("Wifi: no configured ssid found")); }
+    }
+  }
+  else
+  {
+    if (DEBUG) { SerialMon.println(F("Wifi config not present")); }
+  }
+
+  if (internetConnection)
+  {
+    if (DEBUG) { SerialMon.println(F("WiFi connected")); }
+    ip = WiFi.localIP();
+  }
+  else
+  {
+    // No wifi for now : standalone mode. wifiCheck() will retry in loop()
+    wifiStartAp();
+    wifiLastScan = millis();
+  }
+}
+
+// Called from loop(). Never block.
+// If wifi is down, scan every WIFI_RETRY_INTERVAL and reconnect as soon as a configured ssid is back.
+void wifiCheck()
+{
+  if (!networkEnable) { return; }
+
+  // Wifi disabled into config : it was only enable for 10 minutes at startup
+  if (softConfig.wifi.enable == 0 && wifiBootWindow && millis() > WIFI_BOOT_WINDOW)
+  {
+    if (DEBUG) { SerialMon.println(F("Wifi: disabled into config. Shutdown")); }
+    WiFi.mode(WIFI_OFF);
     WiFi.disconnect();
 
-    // Connect to AP mode
-    WiFi.mode(WIFI_AP);
-    WiFi.hostname(SOFT_NAME);
+    wifiBootWindow     = false;
+    wifiScanRunning    = false;
+    wifiApActive       = false;
+    internetConnection = 0;
+    networkEnable      = 0;
+    return;
+  }
 
-    if (DEBUG) { SerialMon.println("Wifi config not present. set AP mode"); }
-    WiFi.softAP(wifiApSsid);
-    if (DEBUG) {SerialMon.println("softap"); }
+  if (WiFi.status() == WL_CONNECTED)
+  {
+    if (!internetConnection)
+    {
+      // Wifi is back
+      internetConnection = 1;
+      wifiScanRunning    = false;
+      wifiStopAp();
+      ip = WiFi.localIP();
+      if (DEBUG) { SerialMon.print(F("Wifi: connected. IP : ")); SerialMon.println(ip); }
+    }
+    return;
+  }
 
-    ip = WiFi.softAPIP();
+  if (internetConnection)
+  {
+    // Wifi just lost. The SDK try to reconnect by itself, give it one interval before scanning
+    internetConnection = 0;
+    wifiLastScan       = millis();
+    if (DEBUG) { SerialMon.println(F("Wifi: connection lost")); }
+  }
 
-    return false;
+  if (!wifiHasConfig())
+  {
+    wifiStartAp();
+    return;
+  }
+
+  if (wifiScanRunning)
+  {
+    int wifiFound = WiFi.scanComplete();
+    if (wifiFound == WIFI_SCAN_RUNNING) { return; }
+
+    wifiScanRunning = false;
+    int wifiIndex = -1;
+    if (wifiFound > 0) { wifiIndex = wifiFindKnownNetwork(wifiFound); }
+    WiFi.scanDelete();
+
+    if (wifiIndex >= 0)
+    {
+      // A configured ssid is visible : connect to it. Result is checked on next calls
+      if (DEBUG) { SerialMon.print(F("Wifi: ssid found, connecting to '")); SerialMon.print(softConfig.wifi.list[wifiIndex].ssid); SerialMon.println(F("'")); }
+      WiFi.hostname(SOFT_NAME);
+      WiFi.begin(softConfig.wifi.list[wifiIndex].ssid.c_str(), softConfig.wifi.list[wifiIndex].password.c_str());
+    }
+    return;
+  }
+
+  if ( (millis() - wifiLastScan) >= WIFI_RETRY_INTERVAL )
+  {
+    // Still no wifi : be sure the AP is up to be able to change config, and scan again
+    wifiStartAp();
+
+    wifiLastScan    = millis();
+    wifiScanRunning = true;
+    WiFi.scanNetworks(true, true);
+  }
 }
 
 
@@ -449,61 +613,28 @@ void updateCheck()
       return;
     }
 
-
     String updateUrl = UPDATE_URL;
-    SerialMon.println("Check for new update at : "); SerialMon.println(updateUrl);
+    SerialMon.print(F("Check for new update at : ")); SerialMon.println(updateUrl);
     ESPhttpUpdate.rebootOnUpdate(1);
     t_httpUpdate_return ret = ESPhttpUpdate.update(updateUrl, SOFT_VERSION);
-    //t_httpUpdate_return ret = ESPhttpUpdate.update(updateUrl, ESP.getSketchMD5() );
 
-    SerialMon.print("return : "); SerialMon.println(ret);
     switch (ret) {
       case HTTP_UPDATE_FAILED:
         SerialMon.printf("HTTP_UPDATE_FAILED Error (%d): %s\n", ESPhttpUpdate.getLastError(), ESPhttpUpdate.getLastErrorString().c_str());
         break;
 
       case HTTP_UPDATE_NO_UPDATES:
-        SerialMon.println("HTTP_UPDATE_NO_UPDATES");
+        SerialMon.println(F("HTTP_UPDATE_NO_UPDATES"));
         break;
 
       case HTTP_UPDATE_OK:
-        SerialMon.println("HTTP_UPDATE_OK");
+        SerialMon.println(F("HTTP_UPDATE_OK"));
         break;
 
       default:
-        SerialMon.print("Undefined HTTP_UPDATE Code: "); SerialMon.println(ret);
-    }
-
-}
-
-void updateWebServerFile(String fileName)
-{
-    HTTPClient httpClient;
-    String urlTemp = BASE_URL;
-    urlTemp += fileName;
-
-    if (DEBUG)
-    {
-      SerialMon.print("updateWebServerFiles : Url for external use : "); SerialMon.println(urlTemp);
-    }
-
-    httpClient.begin(urlTemp);
-    int httpResponseCode = httpClient.GET();
-    if (httpResponseCode > 0)
-    {
-      SerialMon.print("Size from file : "); SerialMon.println(httpClient.getSize());
-
-      File file = SPIFFS.open(fileName, "w");
-      int bytesWritten = httpClient.writeToStream(&file);
-      file.close();
-      httpClient.end();
-
-      SerialMon.print("BytesWritten : "); SerialMon.println(bytesWritten);
-
+        SerialMon.print(F("Undefined HTTP_UPDATE Code: ")); SerialMon.println(ret);
     }
 }
-
-
 
 
 
@@ -516,7 +647,7 @@ String urlencode(String str)
   char c;
   char code0;
   char code1;
-  for (int i = 0; i < str.length(); i++)
+  for (unsigned int i = 0; i < str.length(); i++)
   {
     c = str.charAt(i);
     if (c == ' ')
@@ -555,11 +686,12 @@ void logger(String message)
   {
     HTTPClient httpClientPost;
     String urlTemp = BASE_URL;
-    urlTemp       += "log.php";
+    urlTemp       += F("log.php");
 
-    String data    = "message=";
-    data          += urlencode(String(ip) + " - " + message);
+    String data    = F("message=");
+    data          += urlencode(ip.toString() + " - " + message);
 
+    httpClientPost.setTimeout(3000);
     httpClientPost.begin(urlTemp);
     httpClientPost.addHeader("Content-Type", "application/x-www-form-urlencoded");
     httpClientPost.POST(data);
@@ -568,54 +700,96 @@ void logger(String message)
 }
 
 
-bool dataPut(String type, float temp, unsigned int timestamp)
+
+// ********************************************
+// Teleinfo
+// ********************************************
+// Called for each group of a good frame
+void ticStore(const char *label, const char *value)
 {
-  if (internetConnection)
+  if      (!strcmp_P(label, PSTR("ADSC")))    { tic.CompteurAdresseSecondaire = value; }
+  else if (!strcmp_P(label, PSTR("PRM")))     { tic.CompteurPRM = value; }
+  else if (!strcmp_P(label, PSTR("VTIC")))    { tic.CompteurTicVersion = value; }
+  else if (!strcmp_P(label, PSTR("NGTF")))    { tic.AbonementType = value; }
+  else if (!strcmp_P(label, PSTR("PREF")))    { tic.AbonementPuissance = atol(value); }
+  else if (!strcmp_P(label, PSTR("DATE")))    { tic.reveleDate = value; }
+  else if (!strcmp_P(label, PSTR("LTARF")))   { tic.releveTarif = value; }
+  else if (!strcmp_P(label, PSTR("RELAIS")))  { tic.releveRelais = atol(value); }
+  else if (!strcmp_P(label, PSTR("NTARF")))   { tic.releveIndexEnCours = atol(value); }
+  else if (!strcmp_P(label, PSTR("EAST")))    { tic.releveEnergieTotal = atol(value); }
+  else if (!strcmp_P(label, PSTR("EASF02")))  { tic.releveEnergieHeurePleine = atol(value); }
+  else if (!strcmp_P(label, PSTR("EASF01")))  { tic.releveEnergieHeureCreuse = atol(value); }
+  else if (!strcmp_P(label, PSTR("IRMS1")))   { tic.releveCourantPhase1 = atol(value); }
+  else if (!strcmp_P(label, PSTR("IRMS2")))   { tic.releveCourantPhase2 = atol(value); }
+  else if (!strcmp_P(label, PSTR("IRMS3")))   { tic.releveCourantPhase3 = atol(value); }
+  else if (!strcmp_P(label, PSTR("URMS1")))   { tic.releveTensionPhase1 = atol(value); }
+  else if (!strcmp_P(label, PSTR("URMS2")))   { tic.releveTensionPhase2 = atol(value); }
+  else if (!strcmp_P(label, PSTR("URMS3")))   { tic.releveTensionPhase3 = atol(value); }
+  else if (!strcmp_P(label, PSTR("SINSTS")))  { tic.relevePuissanceTotal = atol(value); }
+  else if (!strcmp_P(label, PSTR("SINSTS1"))) { tic.relevePuissancePhase1 = atol(value); }
+  else if (!strcmp_P(label, PSTR("SINSTS2"))) { tic.relevePuissancePhase2 = atol(value); }
+  else if (!strcmp_P(label, PSTR("SINSTS3"))) { tic.relevePuissancePhase3 = atol(value); }
+}
+
+// Called from loop(). Never block : read what the uart already received.
+// A frame is published only if it is complete and all its checksums are good.
+void ticPoll()
+{
+  if (Serial.hasOverrun())
   {
-    if (softConfig.cloud.url != "" and softConfig.cloud.apiKey != "")
+    // Chars were lost (loop was busy too long) : nothing already received is reliable.
+    // Drop everything and wait for the start of the next frame.
+    while (Serial.available()) { Serial.read(); }
+    ticRx.inFrame = false;
+    ticRx.len     = 0;
+    ticFramesBad++;
+  }
+
+  int budget = TIC_RX_BUFFER;
+  while (budget-- > 0 && Serial.available())
+  {
+    char c = Serial.read();
+    ticLastByte = millis();
+
+    int fnret = ticFeed(&ticRx, c);
+    if (fnret < 0)
     {
-      HTTPClient httpClient;
-      String urlTemp = softConfig.cloud.url;
-      urlTemp += "/update.php";
-      String message = "secret=";
-      message += softConfig.cloud.apiKey;
-      message += "&type=";
-      message += type;
-      message += "&temp=";
-      message += temp;
-      message += "&timestamp=";
-      message += timestamp;
-
-      //String url = urlencode(urlTemp);
-
-      if (DEBUG)
-
-      {
-        SerialMon.print("dataPush : Url for external use : "); SerialMon.println(urlTemp);
-      }
-
-      httpClient.begin(urlTemp);
-      httpClient.addHeader("Content-Type", "application/x-www-form-urlencoded");
-      httpClient.POST(message);
-      httpClient.end();
-
-      return 1;
+      ticFramesBad++;
     }
-    else
+    else if (fnret == 1)
     {
-      if (DEBUG)
+      int groups = ticFrameValid(ticRx.buf, ticRx.len);
+      if (groups > 0)
       {
-        SerialMon.println("dataPush : Missing either cloud.url or cloud.apiKey");
+        memcpy(ticFrame, ticRx.buf, ticRx.len);
+        ticFrame[ticRx.len] = 0;
+        ticFrameLen    = ticRx.len;
+        ticFrameGroups = groups;
+        ticFrameError  = false;
+        ticLastFrame   = millis();
+        ticFramesOk++;
+
+        ticFrameDecode(ticFrame, ticFrameLen, ticStore);
+      }
+      else
+      {
+        ticFramesBad++;
       }
     }
   }
-  else
+
+  // Meter stopped in the middle of a frame
+  if (ticRx.inFrame && (millis() - ticLastByte) > TIC_BYTE_TIMEOUT)
   {
-    if (DEBUG)
-    {
-      SerialMon.println("dataPush : No internet connection");
-    }
-    return 0;
+    ticRx.inFrame = false;
+    ticRx.len     = 0;
+    ticFramesBad++;
+  }
+
+  // No good frame for a while : do not give an old frame as a fresh one
+  if (!ticFrameError && (millis() - ticLastFrame) > TIC_FRAME_TIMEOUT)
+  {
+    ticFrameError = true;
   }
 }
 
@@ -626,11 +800,8 @@ bool dataPut(String type, float temp, unsigned int timestamp)
 // ********************************************
 void webReboot()
 {
-  String message = "<!DOCTYPE HTML>";
-  message += "<html>";
-  message += "Rebbot in progress...<b>";
-  message += "</html>\n";
-  server.send(200, "text/html", message);
+  server.send(200, "text/html", F("<!DOCTYPE HTML><html>Reboot in progress...</html>\n"));
+  delay(200);
 
   ESP.restart();
 }
@@ -656,13 +827,6 @@ void webFsDel()
   storageDel(file);
   server.send(200, "text/html", "done");
 }
-void webFsDownload()
-{
-  String file    = server.arg("file");
-
-  updateWebServerFile(file);
-  server.send(200, "text/html", "done");
-}
 
 
 void webApiConfig()
@@ -671,9 +835,21 @@ void webApiConfig()
   server.send(200, "application/json", dataJsonConfig);
 }
 
+// Raw frame, as sent by the meter (without STX / ETX)
 void webApiMessage()
 {
-  server.send(200, "application/json", trame);
+  if (ticFrameError)
+  {
+    server.send(200, "application/json", F("Erreur de lecteur sur le compteur"));
+  }
+  else if (ticFrameLen == 0)
+  {
+    server.send(200, "application/json", "");
+  }
+  else
+  {
+    server.send_P(200, "application/json", ticFrame, ticFrameLen);
+  }
 }
 
 void webApiTeleinfo()
@@ -698,27 +874,54 @@ void webApiTeleinfo()
   jsonConfig["releveCourantPhase3"]       = tic.releveCourantPhase3;
   jsonConfig["releveTensionPhase1"]       = tic.releveTensionPhase1;
   jsonConfig["releveTensionPhase2"]       = tic.releveTensionPhase2;
-  jsonConfig["releveTensionPhase3"]      = tic.releveTensionPhase3;
-  jsonConfig["relevePuissanceTotal"]     = tic.relevePuissanceTotal;
-  jsonConfig["relevePuissancePhase1"]    = tic.relevePuissancePhase1;
-  jsonConfig["relevePuissancePhase2"]    = tic.relevePuissancePhase2;
-  jsonConfig["relevePuissancePhase3"]    = tic.relevePuissancePhase3;
-  //jsonConfig[""] = tic.;
+  jsonConfig["releveTensionPhase3"]       = tic.releveTensionPhase3;
+  jsonConfig["relevePuissanceTotal"]      = tic.relevePuissanceTotal;
+  jsonConfig["relevePuissancePhase1"]     = tic.relevePuissancePhase1;
+  jsonConfig["relevePuissancePhase2"]     = tic.relevePuissancePhase2;
+  jsonConfig["relevePuissancePhase3"]     = tic.relevePuissancePhase3;
 
   serializeJson(jsonConfig, dataJsonConfig);
 
   server.send(200, "application/json", dataJsonConfig);
 }
 
+// State of the module, for remote diagnostic
+void webApiStatus()
+{
+  String dataJson;
+  DynamicJsonDocument json(800);
+
+  json["softName"]       = SOFT_NAME;
+  json["version"]        = SOFT_VERSION;
+  json["date"]           = SOFT_DATE;
+  json["uptime"]         = millis() / 1000;
+  json["resetReason"]    = ESP.getResetReason();
+  json["freeHeap"]       = ESP.getFreeHeap();
+  json["wifiConnected"]  = internetConnection;
+  json["wifiSsid"]       = WiFi.SSID();
+  json["wifiSignal"]     = WiFi.RSSI();
+  json["wifiAp"]         = wifiApActive;
+  json["ip"]             = ip.toString();
+  json["ticError"]       = ticFrameError;
+  json["ticFramesOk"]    = ticFramesOk;
+  json["ticFramesBad"]   = ticFramesBad;
+  json["ticFrameSize"]   = ticFrameLen;
+  json["ticFrameGroups"] = ticFrameGroups;
+  json["ticFrameAge"]    = (millis() - ticLastFrame) / 1000;
+
+  serializeJson(json, dataJson);
+  server.send(200, "application/json", dataJson);
+}
+
 
 
 void webNotFound() {
-  String message = "File Not Found\n\n";
-  message += "URI: ";
+  String message = F("File Not Found\n\n");
+  message += F("URI: ");
   message += server.uri();
-  message += "\nMethod: ";
+  message += F("\nMethod: ");
   message += (server.method() == HTTP_GET) ? "GET" : "POST";
-  message += "\nArguments: ";
+  message += F("\nArguments: ");
   message += server.args();
   message += "\n";
   for (uint8_t i = 0; i < server.args(); i++) {
@@ -730,70 +933,38 @@ void webNotFound() {
 
 void webWrite()
 {
-  String message;
-
-  String cloudUrl        = server.arg("cloudUrl");
-  String cloudApiKey     = server.arg("cloudApiKey");
-  String cloudEnable     = server.arg("cloudEnable");
-
   String wifiEnable      = server.arg("wifiEnable");
-
   String checkUpdate     = server.arg("checkUpdateEnable");
-
 
   // Global ----------
   if (checkUpdate != "")
   {
-    softConfig.checkUpdateEnable = false;
-    if ( checkUpdate == "1") { softConfig.checkUpdateEnable = true; }
+    softConfig.checkUpdateEnable = (checkUpdate == "1");
     configSave();
   }
 
   // Wifi
   if ( wifiEnable != "")
   {
-    softConfig.wifi.enable = false;
-    if ( wifiEnable == "1") { softConfig.wifi.enable = true; }
+    softConfig.wifi.enable = (wifiEnable == "1");
     configSave();
   }
 
-  // Cloud
-  if (cloudEnable != "")
-  {
-    softConfig.cloud.enable = false;
-    if ( cloudEnable == "1") { softConfig.cloud.enable = true; }
-    configSave();
-  }
-  if (cloudUrl != "")
-  {
-    softConfig.cloud.url = cloudUrl;
-    configSave();
-  }
-  if (cloudApiKey != "")
-  {
-    softConfig.cloud.apiKey = cloudApiKey;
-    configSave();
-  }
-
-  SerialMon.println("Write done");
-  message += "Write done...\n";
-  server.send(200, "text/plain", message);
+  server.send(200, "text/plain", F("Write done...\n"));
 }
 
 void webWifiSetup()
 {
   String wifiList = wifiScan();
-  String message = "<!DOCTYPE HTML>";
-  message += "<html>";
+  String message = F("<!DOCTYPE HTML><html>");
 
   message += SOFT_NAME;
-  message += "<br><br>\n";
+  message += F("<br><br>\n");
 
-  message += "Please configure your Wifi : <br>\n";
-  message += "<p>\n";
+  message += F("Please configure your Wifi : <br>\n<p>\n");
   message += wifiList;
-  message += "</p>\n<form method='get' action='setting'><label>SSID: </label><input name='ssid' length=32><input name='pass' length=64><input type='submit'></form>\n";
-  message += "</html>\n";
+  message += F("</p>\n<form method='get' action='setting'><label>SSID: </label><input name='ssid' length=32><input name='pass' length=64><input type='submit'></form>\n");
+  message += F("</html>\n");
   server.send(200, "text/html", message);
 }
 
@@ -805,160 +976,25 @@ void webWifiWrite()
   String qpass = server.arg("pass");
   if (qsid.length() > 0 && qpass.length() > 0)
   {
-    SerialMon.print("Debug : qsid : ");SerialMon.println(qsid);
-    SerialMon.print("Debug : qpass : ");SerialMon.println(qpass);
-    softConfig.wifi.ssid     = qsid;
-    softConfig.wifi.password = qpass;
+    // The new network takes the next slot of the list and becomes the prefered one
+    softConfig.wifi.list[softConfig.wifi.nextRecord].ssid     = qsid;
+    softConfig.wifi.list[softConfig.wifi.nextRecord].password = qpass;
+    softConfig.wifi.prefered                                  = softConfig.wifi.nextRecord;
+    softConfig.wifi.nextRecord++;
+    if (softConfig.wifi.nextRecord >= WIFINUMBER) { softConfig.wifi.nextRecord = 0; }
     softConfig.wifi.enable   = 1;
     configSave();
 
-    content = "{\"Success\":\"saved to eeprom... reset to boot into new wifi\"}";
+    content = F("{\"Success\":\"saved... reset to boot into new wifi\"}");
     statusCode = 200;
   }
   else
   {
-    content = "{\"Error\":\"404 not found\"}";
+    content = F("{\"Error\":\"404 not found\"}");
     statusCode = 404;
-    SerialMon.println("Sending 404");
   }
   server.send(statusCode, "application/json", content);
 }
-
-
-
-
-
-
-//Teleinfo
-boolean ticCheck()
-{
-  boolean error = false;
-
-
-  //Serial.println("reading..");
-  trame="";
-
-  //Vide le buffer : indispensable !
-  while(Serial.available())
-  {
-    Serial.read();
-  };
-
-  //On attend le debut (et on arrete si ca dure plus de 5 secondes)
-  while(Serial.read()!=0x02)
-  {
-    yield();
-    if(millis() - lastRead > 5000)
-    {
-      error = true;
-      trame = "Erreur de lecteur sur le compteur";
-      break;
-    }
-  }
-
-  return error;
-}
-
-void ticGetInfo()
-{
-
-  //boucle pour récuperer le contenu du port serieO
-  while(true)
-  {
-
-    //On attent le buffer, (!)
-    while(!Serial.available())
-    {
-      yield();
-    };
-
-    char c = Serial.read();
-
-    //fin de la trame
-    if(c==0X03)
-    {
-      break;
-    }
-    else
-    {
-      trame += c;
-    }
-    yield();
-  };
-
-
-  int startLine = 1; // first line is empty. need to patch for empty line.
-  int stopLine  = 0;
-  int i         = 0;
-  String line;
-  int startValue = 0;
-  int stopValue  = 0;
-
-  char valueDelimiter = 0x09 ; // 0x09 = \t  -- 0x20 = space
-  char lineDelimiter  = 0x0A ; // 0x0A = \n  -- 0x20 = space
-
-  if(trame.length()>0)
-  {
-
-    do
-    {
-      // get line by line
-      stopLine = trame.indexOf(lineDelimiter, startLine);
-      if (stopLine < 0) { break; }
-
-      line = trame.substring(startLine, stopLine - 1);
-
-      // get all values in the line
-      startValue = line.indexOf(valueDelimiter);
-      stopValue  = line.lastIndexOf(valueDelimiter);
-
-      String label    = line.substring(0, startValue);
-      String value    = line.substring(startValue+1, stopValue);
-      String checksum = line.substring(stopValue+1 );
-
-      if      (label == "ADSC") { tic.CompteurAdresseSecondaire = value; }
-      else if (label == "PRM")  { tic.CompteurPRM = value; }
-      else if (label == "VTIC")  { tic.CompteurTicVersion = value; }
-      else if (label == "NGTF")  { tic.AbonementType = value; }
-      else if (label == "PREF")  { tic.AbonementPuissance = value.toInt(); }
-      else if (label == "DATE")  { tic.reveleDate = value; }
-      else if (label == "LTARF")  { tic.releveTarif = value; }
-      else if (label == "RELAIS")  { tic.releveRelais = value.toInt(); }
-      else if (label == "NTARF")  { tic.releveIndexEnCours = value.toInt(); }
-      else if (label == "EAST")  { tic.releveEnergieTotal = value.toInt(); }
-      else if (label == "EASF02")  { tic.releveEnergieHeurePleine = value.toInt(); }
-      else if (label == "EASF01")  { tic.releveEnergieHeureCreuse = value.toInt(); }
-      else if (label == "IRMS1")  { tic.releveCourantPhase1 = value.toInt(); }
-      else if (label == "IRMS2")  { tic.releveCourantPhase2 = value.toInt(); }
-      else if (label == "IRMS3")  { tic.releveCourantPhase3 = value.toInt(); }
-      else if (label == "URMS1")  { tic.releveTensionPhase1 = value.toInt(); }
-      else if (label == "URMS2")  { tic.releveTensionPhase2 = value.toInt(); }
-      else if (label == "URMS3")  { tic.releveTensionPhase3 = value.toInt(); }
-      else if (label == "SINSTS")  { tic.relevePuissanceTotal = value.toInt(); }
-      else if (label == "SINSTS1")  { tic.relevePuissancePhase1 = value.toInt(); }
-      else if (label == "SINSTS2")  { tic.relevePuissancePhase2 = value.toInt(); }
-      else if (label == "SINSTS3")  { tic.relevePuissancePhase3 = value.toInt(); }
-//      else if (label == "")  { tic. = value; }
-
-      //sendMQTT(libel,val); //if checksum ok
-
-      startLine = stopLine+1;
-      yield();
-    } while (stopLine >=0);
-  }
-}
-
-
-
-
-
-
-
-
-
-
-
-
 
 
 
@@ -969,39 +1005,38 @@ void setup()
   SerialMon.begin(115200);
 
   SerialMon.println("");
-  SerialMon.print("Welcome to "); SerialMon.print(SOFT_NAME); SerialMon.print(" - "); SerialMon.println(SOFT_VERSION);
+  SerialMon.print(F("Welcome to ")); SerialMon.print(SOFT_NAME); SerialMon.print(F(" - ")); SerialMon.println(SOFT_VERSION);
 
-  Serial.begin(9600,SERIAL_7E1); //config pour lire la TI
+  // Teleinfo, standard mode
+  Serial.setRxBufferSize(TIC_RX_BUFFER);
+  Serial.begin(9600, SERIAL_7E1);
 
   // FileSystem
   if (SPIFFS.begin())
   {
     boolean configFileToCreate = 0;
+
+    // Finish or cancel a write interrupted by a power loss
+    storageRecover("/config.json");
+
     // check if we have et config file
     if (SPIFFS.exists("/config.json"))
     {
-      SerialMon.println("Config.json found. read data");
-      configRead(softConfig);
+      SerialMon.println(F("Config.json found. read data"));
+      bool configConverted = false;
+      configRead(softConfig, configConverted);
 
       if (softConfig.softName != SOFT_NAME)
       {
-        SerialMon.println("Not the same softname");
-        SerialMon.print("Name from configFile : "); SerialMon.println(softConfig.softName);
-        SerialMon.print("Name from code       : "); SerialMon.println(SOFT_NAME);
+        SerialMon.println(F("Config.json can not be read or is not for this firmware"));
         configFileToCreate = 1;
       }
-      else
+      else if (configConverted)
       {
-        // For update
-        /*
-        if ( softConfig.softVersion < "0.1.66")
-        {
-          softConfig.message.enable      = 0;
-          configSave();
-        }
-        */
+        // File written by a version before 0.1.13 : save it with the list of networks
+        SerialMon.println(F("Config.json : old wifi format converted"));
+        configSave();
       }
-
     }
     else
     {
@@ -1010,24 +1045,21 @@ void setup()
 
     if (configFileToCreate == 1)
     {
-      // No config found.
-      // Start in AP mode to configure
-      // debug create object here
-      SerialMon.println("Config.json not found. Create one");
-      SerialMon.println("Clear SPIFF before");
-      SPIFFS.format();
+      // No usable config : write a default one. Other files are kept.
+      SerialMon.println(F("Config.json not found. Create one"));
 
       softConfig.wifi.enable       = 1;
-      softConfig.wifi.ssid         = "";
-      softConfig.wifi.password     = "";
-      softConfig.cloud.enable      = 0;
-      softConfig.cloud.url         = "";
-      softConfig.cloud.apiKey      = "";
+      softConfig.wifi.prefered     = 0;
+      softConfig.wifi.nextRecord   = 0;
+      for (int i = 0; i < WIFINUMBER; i++)
+      {
+        softConfig.wifi.list[i].ssid     = "";
+        softConfig.wifi.list[i].password = "";
+      }
       softConfig.softName          = SOFT_NAME;
       softConfig.softVersion       = SOFT_VERSION;
       softConfig.checkUpdateEnable = 1;
 
-      SerialMon.println("Config.json : load save function");
       configSave();
     }
   }
@@ -1039,19 +1071,9 @@ void setup()
   }
 
 
-  internetConnection = wifiConnect(softConfig.wifi.ssid, softConfig.wifi.password);
+  wifiSetup();
 
-  if (softConfig.wifi.enable)
-  {
-    wifiActivationTempo = 0;
-  }
-  else
-  {
-    if (DEBUG) { SerialMon.println("Deactive wifi in 5 mins."); }
-    wifiActivationTempo = 600;
-  }
-
-  SerialMon.println("End of wifi config");
+  SerialMon.println(F("End of wifi config"));
 
   // Start the server
   server.on("/write", webWrite);
@@ -1060,6 +1082,7 @@ void setup()
   server.on("/api/config", webApiConfig);
   server.on("/api/message", webApiMessage);
   server.on("/api/teleinfo", webApiTeleinfo);
+  server.on("/api/status", webApiStatus);
 
   server.on("/setting", webWifiWrite);
   server.on("/wifi", webWifiSetup);
@@ -1068,18 +1091,6 @@ void setup()
   server.on("/fs/dir", webFsDir);
   server.on("/fs/read", webFsRead);
   server.on("/fs/del", webFsDel);
-  server.on("/fs/download", webFsDownload);
-
-  server.serveStatic("/web/", SPIFFS, "/webserver/");
-
-  server.serveStatic("/", SPIFFS, "/webserver/index.html");
-  server.serveStatic("/config", SPIFFS, "/webserver/config.html");
-
-  server.serveStatic("/web/bootstrap-3.4.1.min.css", SPIFFS, "/webserver/bootstrap-3.4.1.min.css");
-  server.serveStatic("/web/bootstrap-3.4.1.min.js", SPIFFS, "/webserver/bootstrap-3.4.1.min.js");
-  server.serveStatic("/web/fontawesome-v5.7.2-all.css", SPIFFS, "/webserver/fontawesome-v5.7.2-all.css");
-  server.serveStatic("/web/highcharts.js", SPIFFS, "/webserver/highcharts.js");
-  server.serveStatic("/web/jquery-3.5.1.min.js", SPIFFS, "/wevserver/jquery-3.5.1.min.js");
 
   server.serveStatic("/fs/config", SPIFFS, "/config.json");
   server.onNotFound(webNotFound);
@@ -1087,41 +1098,9 @@ void setup()
 
   if (DEBUG)
   {
-    SerialMon.print("Http: Server started at http://");
+    SerialMon.print(F("Http: Server started at http://"));
     SerialMon.print(ip);
-    SerialMon.println("/");
-    SerialMon.print("Status : ");
-    SerialMon.println(WiFi.RSSI());
-  }
-
-  delay(1000);
-
-
-  if (internetConnection)
-  {
-    // check update
-    updateCheck();
-
-    // get time();
-    timeClient.begin();
-
-    logger("Starting bicoqueTemp");
-    messageToLog = SOFT_VERSION ; messageToLog += " "; messageToLog += SOFT_DATE;
-    logger(messageToLog);
-  }
-
-
-
-  //-- things to do for upgrade after internet connection TODO: what we do if we have not internet connection... Example for the first use....
-  if ( softConfig.softVersion < "0.1.07")
-  {
-    updateWebServerFile("/webserver/bootstrap-3.4.1.min.css");
-    updateWebServerFile("/webserver/bootstrap-3.4.1.min.js");
-    updateWebServerFile("/webserver/fontawesome-v5.7.2-all.css");
-    updateWebServerFile("/webserver/highcharts.js");
-    updateWebServerFile("/webserver/jquery-3.5.1.min.js");
-    updateWebServerFile("/webserver/index.html");
-    updateWebServerFile("/webserver/config.html");
+    SerialMon.println(F("/"));
   }
 
 
@@ -1131,6 +1110,10 @@ void setup()
     configSave();
   }
 
+  // Chars received during the boot are not usable
+  while (Serial.available()) { Serial.read(); }
+  Serial.hasOverrun();
+  ticLastFrame = millis();
 }
 
 
@@ -1141,83 +1124,38 @@ void setup()
 
 void loop()
 {
-  // We check httpserver evry 1 sec
-  // We check Temp every X sec
-
-  int timeNow = timeClient.getEpochTime();
-
   if (networkEnable)
   {
     // check web client connections
     server.handleClient();
-    timeClient.update();
-
-   // Check if we have a delay on wifi to disable it
-   if (wifiActivationTempo > 0 )
-   {
-      if (wifiActivationTempo > (millis() / 1000) )
-      {
-        if (softConfig.wifi.enable)
-        {
-          // try to reconnect evry 5 mins
-      internetConnection = wifiConnect(softConfig.wifi.ssid, softConfig.wifi.password);
-
-          if (internetConnection)
-          {
-            wifiActivationTempo = 0;
-          }
-          else
-          {
-            wifiActivationTempo = (millis() / 1000) + 600;
-          }
-        }
-        else
-        {
-          // Need to de-active wifi
-          WiFi.mode(WIFI_OFF);
-          WiFi.disconnect();
-
-          wifiActivationTempo = 0;
-          networkEnable       = 0;
-        }
-      }
-   }
   }
 
+  wifiCheck();
 
+  ticPoll();
 
-
-  if(millis()-lastRead > readInterval || millis()-lastRead < 0)
+  // Update check : as soon as wifi is up, then every hour
+  if (internetConnection && (!updateChecked || (millis() - updateLastCheck) >= UPDATE_INTERVAL))
   {
-    lastRead       = millis();
+    bool firstCheck = !updateChecked;
+    updateChecked   = true;
+    updateLastCheck = millis();
 
-    if (! ticCheck())
-    {
-      ticGetInfo();
-    }
-
-  }
-
-
-
-
-
-
-
-  if ( (timerPerHourLast + 3600) < timeNow )
-  {
     updateCheck();
-    timerPerHourLast = timeNow;
 
-    if (DEBUG)
+    String messageToLog;
+    if (firstCheck)
     {
-      messageToLog = "Log message: for debug";
-      logger(messageToLog);
+      messageToLog  = F("Starting ");
+      messageToLog += SOFT_NAME; messageToLog += " "; messageToLog += SOFT_VERSION; messageToLog += " "; messageToLog += SOFT_DATE;
+      messageToLog += F(" - reset : "); messageToLog += ESP.getResetReason();
     }
-
-    if (rebootEvry == 0) { ESP.restart(); } else { rebootEvry--; }
-
+    else
+    {
+      messageToLog  = F("Alive - uptime : "); messageToLog += millis() / 1000;
+      messageToLog += F(" s - frames ok/bad : "); messageToLog += ticFramesOk; messageToLog += "/"; messageToLog += ticFramesBad;
+      messageToLog += F(" - wifi : "); messageToLog += WiFi.RSSI();
+    }
+    logger(messageToLog);
   }
-
-  //delay(100);
 }
