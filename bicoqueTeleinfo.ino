@@ -1,5 +1,10 @@
 /*
 
+References :
+https://blog.electronique-radioamateur.fr/tic-linky-en-mode-standard/
+https://github.com/jbdesbas/esp8266teleinfo/blob/master/esp8266teleinfo.ino
+https://jbdesbas.wordpress.com/2017/02/25/recuperer-les-informations-du-compteur-edf-avec-un-esp8266/
+
 */
 
 // basic
@@ -19,8 +24,8 @@
 
 // firmware version
 #define SOFT_NAME "bicoqueTeleinfo"
-#define SOFT_VERSION "0.1.08"
-#define SOFT_DATE "2021-02-02"
+#define SOFT_VERSION "0.1.12"
+#define SOFT_DATE "2021-02-12"
 
 #define DEBUG 1
 
@@ -37,7 +42,7 @@ NTPClient timeClient(ntpUDP, NTP_SERVER , (NTP_TIME_ZONE * 3600) , 86400000);
 
 // Teleinfo
 int lastRead     = 60000;
-int readInterval = 20*1000;
+int readInterval = 10*1000;
 String trame     = "";
 
 
@@ -68,7 +73,7 @@ ESP8266WebServer server(80);
 
 
 // config default
-typedef struct configWifi 
+typedef struct configWifi
 {
   String ssid;
   String password;
@@ -93,9 +98,37 @@ config softConfig;
 
 typedef struct teleinfo
 {
-  String CompteurAdresse;
-};
+  String CompteurAdresseSecondaire;
+  String CompteurPRM;
+  String CompteurTicVersion;
+  String AbonementType;
+  int AbonementPuissance;
+  int AbonementPuissanceCoupure;
 
+  String reveleDate;
+  String releveTarif;
+  int releveRelais;
+  int releveIndexEnCours;
+  unsigned long releveEnergieTotal;
+  unsigned long releveEnergieHeurePleine;
+  unsigned long releveEnergieHeureCreuse;
+
+
+  int releveCourantPhase1;
+  int releveCourantPhase2;
+  int releveCourantPhase3;
+
+  int releveTensionPhase1;
+  int releveTensionPhase2;
+  int releveTensionPhase3;
+
+  int relevePuissanceTotal;
+  int relevePuissancePhase1;
+  int relevePuissancePhase2;
+  int relevePuissancePhase3;
+
+};
+teleinfo tic;
 
 
 
@@ -124,7 +157,7 @@ String storageDir(String name)
 {
     String output;
     Dir dir = SPIFFS.openDir(name);
-    while (dir.next()) 
+    while (dir.next())
     {
       output += dir.fileName();
       output += " - ";
@@ -170,6 +203,7 @@ bool storageWrite(char *fileName, String dataText)
 {
   File file = SPIFFS.open(fileName, "w");
   file.println(dataText);
+
 
   file.close();
 
@@ -218,7 +252,7 @@ bool configSave()
   String dataJsonConfig = configSerialize();
   bool fnret = storageWrite("/config.json", dataJsonConfig);
 
-  if (DEBUG) 
+  if (DEBUG)
   {
     SerialMon.print("write config : ");
     SerialMon.println(dataJsonConfig);
@@ -463,7 +497,7 @@ void updateWebServerFile(String fileName)
       int bytesWritten = httpClient.writeToStream(&file);
       file.close();
       httpClient.end();
- 
+
       SerialMon.print("BytesWritten : "); SerialMon.println(bytesWritten);
 
     }
@@ -555,6 +589,7 @@ bool dataPut(String type, float temp, unsigned int timestamp)
       //String url = urlencode(urlTemp);
 
       if (DEBUG)
+
       {
         SerialMon.print("dataPush : Url for external use : "); SerialMon.println(urlTemp);
       }
@@ -641,6 +676,40 @@ void webApiMessage()
   server.send(200, "application/json", trame);
 }
 
+void webApiTeleinfo()
+{
+  String dataJsonConfig;
+  DynamicJsonDocument jsonConfig(1200);
+
+  jsonConfig["CompteurAdresseSecondaire"] = tic.CompteurAdresseSecondaire;
+  jsonConfig["CompteurPRM"]               = tic.CompteurPRM;
+  jsonConfig["CompteurTicVersion"]        = tic.CompteurTicVersion;
+  jsonConfig["AbonementType"]             = tic.AbonementType;
+  jsonConfig["AbonementPuissance"]        = tic.AbonementPuissance;
+  jsonConfig["reveleDate"]                = tic.reveleDate;
+  jsonConfig["releveTarif"]               = tic.releveTarif;
+  jsonConfig["releveRelais"]              = tic.releveRelais;
+  jsonConfig["releveIndexEnCours"]        = tic.releveIndexEnCours;
+  jsonConfig["releveEnergieTotal"]        = tic.releveEnergieTotal;
+  jsonConfig["releveEnergieHeurePleine"]  = tic.releveEnergieHeurePleine;
+  jsonConfig["releveEnergieHeureCreuse"]  = tic.releveEnergieHeureCreuse;
+  jsonConfig["releveCourantPhase1"]       = tic.releveCourantPhase1;
+  jsonConfig["releveCourantPhase2"]       = tic.releveCourantPhase2;
+  jsonConfig["releveCourantPhase3"]       = tic.releveCourantPhase3;
+  jsonConfig["releveTensionPhase1"]       = tic.releveTensionPhase1;
+  jsonConfig["releveTensionPhase2"]       = tic.releveTensionPhase2;
+  jsonConfig["releveTensionPhase3"]      = tic.releveTensionPhase3;
+  jsonConfig["relevePuissanceTotal"]     = tic.relevePuissanceTotal;
+  jsonConfig["relevePuissancePhase1"]    = tic.relevePuissancePhase1;
+  jsonConfig["relevePuissancePhase2"]    = tic.relevePuissancePhase2;
+  jsonConfig["relevePuissancePhase3"]    = tic.relevePuissancePhase3;
+  //jsonConfig[""] = tic.;
+
+  serializeJson(jsonConfig, dataJsonConfig);
+
+  server.send(200, "application/json", dataJsonConfig);
+}
+
 
 
 void webNotFound() {
@@ -658,6 +727,7 @@ void webNotFound() {
   server.send(404, "text/plain", message);
 }
 
+
 void webWrite()
 {
   String message;
@@ -671,7 +741,7 @@ void webWrite()
   String checkUpdate     = server.arg("checkUpdateEnable");
 
 
-  // Global ----------  
+  // Global ----------
   if (checkUpdate != "")
   {
     softConfig.checkUpdateEnable = false;
@@ -794,7 +864,7 @@ void ticGetInfo()
 
   //boucle pour récuperer le contenu du port serieO
   while(true)
-  { 
+  {
 
     //On attent le buffer, (!)
     while(!Serial.available())
@@ -810,45 +880,71 @@ void ticGetInfo()
       break;
     }
     else
-    {   
+    {
       trame += c;
     }
     yield();
   };
 
 
-  int start = -1;
-  int stop  = -1;
-  int i     = 0;
+  int startLine = 1; // first line is empty. need to patch for empty line.
+  int stopLine  = 0;
+  int i         = 0;
+  String line;
+  int startValue = 0;
+  int stopValue  = 0;
+
+  char valueDelimiter = 0x09 ; // 0x09 = \t  -- 0x20 = space
+  char lineDelimiter  = 0x0A ; // 0x0A = \n  -- 0x20 = space
 
   if(trame.length()>0)
   {
-    while(true)
+
+    do
     {
-      start = trame.indexOf(0x0A,stop+1); //le stop précédent
+      // get line by line
+      stopLine = trame.indexOf(lineDelimiter, startLine);
+      if (stopLine < 0) { break; }
 
-      if (start==-1) { break; } //fini !
+      line = trame.substring(startLine, stopLine - 1);
 
-      stop = trame.indexOf(0x0D,start+1);
+      // get all values in the line
+      startValue = line.indexOf(valueDelimiter);
+      stopValue  = line.lastIndexOf(valueDelimiter);
 
-      int sep1=trame.indexOf(0x20,start+1);
-      int sep2=trame.indexOf(0x20,sep1+1);
-                                        
-      String libel = trame.substring(start+1,sep1);
-      String val   = trame.substring(sep1+1,sep2);
-      String crc   = trame.substring(sep2+1,stop);
+      String label    = line.substring(0, startValue);
+      String value    = line.substring(startValue+1, stopValue);
+      String checksum = line.substring(stopValue+1 );
+
+      if      (label == "ADSC") { tic.CompteurAdresseSecondaire = value; }
+      else if (label == "PRM")  { tic.CompteurPRM = value; }
+      else if (label == "VTIC")  { tic.CompteurTicVersion = value; }
+      else if (label == "NGTF")  { tic.AbonementType = value; }
+      else if (label == "PREF")  { tic.AbonementPuissance = value.toInt(); }
+      else if (label == "DATE")  { tic.reveleDate = value; }
+      else if (label == "LTARF")  { tic.releveTarif = value; }
+      else if (label == "RELAIS")  { tic.releveRelais = value.toInt(); }
+      else if (label == "NTARF")  { tic.releveIndexEnCours = value.toInt(); }
+      else if (label == "EAST")  { tic.releveEnergieTotal = value.toInt(); }
+      else if (label == "EASF02")  { tic.releveEnergieHeurePleine = value.toInt(); }
+      else if (label == "EASF01")  { tic.releveEnergieHeureCreuse = value.toInt(); }
+      else if (label == "IRMS1")  { tic.releveCourantPhase1 = value.toInt(); }
+      else if (label == "IRMS2")  { tic.releveCourantPhase2 = value.toInt(); }
+      else if (label == "IRMS3")  { tic.releveCourantPhase3 = value.toInt(); }
+      else if (label == "URMS1")  { tic.releveTensionPhase1 = value.toInt(); }
+      else if (label == "URMS2")  { tic.releveTensionPhase2 = value.toInt(); }
+      else if (label == "URMS3")  { tic.releveTensionPhase3 = value.toInt(); }
+      else if (label == "SINSTS")  { tic.relevePuissanceTotal = value.toInt(); }
+      else if (label == "SINSTS1")  { tic.relevePuissancePhase1 = value.toInt(); }
+      else if (label == "SINSTS2")  { tic.relevePuissancePhase2 = value.toInt(); }
+      else if (label == "SINSTS3")  { tic.relevePuissancePhase3 = value.toInt(); }
+//      else if (label == "")  { tic. = value; }
 
       //sendMQTT(libel,val); //if checksum ok
 
-      i++;
-      if(i>50)
-      {
-        break;
-        // Serial.println("Erreur");
-      };
-
+      startLine = stopLine+1;
       yield();
-    }
+    } while (stopLine >=0);
   }
 }
 
@@ -867,7 +963,7 @@ void ticGetInfo()
 
 
 
-void setup() 
+void setup()
 {
   // Start the Serial Monitor
   SerialMon.begin(115200);
@@ -963,6 +1059,7 @@ void setup()
 
   server.on("/api/config", webApiConfig);
   server.on("/api/message", webApiMessage);
+  server.on("/api/teleinfo", webApiTeleinfo);
 
   server.on("/setting", webWifiWrite);
   server.on("/wifi", webWifiSetup);
@@ -1042,12 +1139,12 @@ void setup()
 
 
 
-void loop() 
+void loop()
 {
   // We check httpserver evry 1 sec
   // We check Temp every X sec
 
-  int timeNow = timeClient.getEpochTime(); 
+  int timeNow = timeClient.getEpochTime();
 
   if (networkEnable)
   {
@@ -1063,8 +1160,8 @@ void loop()
         if (softConfig.wifi.enable)
         {
           // try to reconnect evry 5 mins
-	  internetConnection = wifiConnect(softConfig.wifi.ssid, softConfig.wifi.password);
- 
+      internetConnection = wifiConnect(softConfig.wifi.ssid, softConfig.wifi.password);
+
           if (internetConnection)
           {
             wifiActivationTempo = 0;
@@ -1114,7 +1211,7 @@ void loop()
 
     if (DEBUG)
     {
-      messageToLog = "Log message: for debug"; 
+      messageToLog = "Log message: for debug";
       logger(messageToLog);
     }
 
