@@ -112,7 +112,7 @@ Les valeurs gardent la derniere lecture valide : regarder `ticError` dans `/api/
 ```json
 {
   "softName": "bicoqueTeleinfo",
-  "version": "0.1.13",
+  "version": "0.1.14",
   "date": "2026-12-28",
   "uptime": 86400,
   "resetReason": "Software/System restart",
@@ -212,7 +212,7 @@ arduino-cli lib install "ArduinoJson@6.21.5"
 arduino-cli compile -b esp8266:esp8266:nodemcuv2 .
 ```
 
-Le sketch doit etre dans un dossier nomme `bicoqueTeleinfo`, avec `lib/tic.h`.
+Le sketch doit etre dans un dossier nomme `bicoqueTeleinfo`, avec le dossier `lib/`.
 
 `lib/tic.h` ne depend pas d'Arduino : le lecteur de trames peut etre compile et teste sur un PC.
 
@@ -222,6 +222,7 @@ Le sketch doit etre dans un dossier nomme `bicoqueTeleinfo`, avec `lib/tic.h`.
 |--------|---------|
 | `bicoqueTeleinfo.ino` | Firmware (WiFi, serveur web, API, mise a jour) |
 | `lib/tic.h` | Lecteur de trames teleinfo : reception, controle, decodage |
+| `lib/wifi.h` | Pile WiFi (liste de reseaux, point d'acces, scan et reconnexion), commune avec [bicoqueEVSE](https://github.com/maertems/bicoqueEVSE) : le fichier doit rester identique dans chaque projet |
 | `bicoqueTeleinfo.ino.nodemcu.bin` | Dernier binaire compile |
 
 ## Limites connues

@@ -112,7 +112,7 @@ Values keep the last good reading: check `ticError` in `/api/status` to know whe
 ```json
 {
   "softName": "bicoqueTeleinfo",
-  "version": "0.1.13",
+  "version": "0.1.14",
   "date": "2026-12-28",
   "uptime": 86400,
   "resetReason": "Software/System restart",
@@ -212,7 +212,7 @@ arduino-cli lib install "ArduinoJson@6.21.5"
 arduino-cli compile -b esp8266:esp8266:nodemcuv2 .
 ```
 
-The sketch must be in a folder named `bicoqueTeleinfo`, with `lib/tic.h`.
+The sketch must be in a folder named `bicoqueTeleinfo`, with the `lib/` folder.
 
 `lib/tic.h` has no Arduino dependency: the frame reader can be compiled and tested on a PC.
 
@@ -222,6 +222,7 @@ The sketch must be in a folder named `bicoqueTeleinfo`, with `lib/tic.h`.
 |------|---------|
 | `bicoqueTeleinfo.ino` | Firmware (WiFi, web server, API, update) |
 | `lib/tic.h` | Teleinfo frame reader: reception, checksum, decoding |
+| `lib/wifi.h` | WiFi stack (network list, access point, scan and reconnection), shared with [bicoqueEVSE](https://github.com/maertems/bicoqueEVSE): the file must stay identical in every project |
 | `bicoqueTeleinfo.ino.nodemcu.bin` | Latest built binary |
 
 ## Known limits
